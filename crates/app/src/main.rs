@@ -2,30 +2,9 @@
 
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
 
-/// Removes leftover `.old`/`.new` update files only when the active binary exists.
-fn sweep_old_update_files() {
-    let Ok(exe) = std::env::current_exe() else {
-        return;
-    };
-    if !exe.exists() {
-        return;
-    }
-    let mut old_path = exe.as_os_str().to_os_string();
-    old_path.push(".old");
-    let old = std::path::PathBuf::from(old_path);
-    if old.exists() {
-        let _ = std::fs::remove_file(old);
-    }
-    let mut new_path = exe.as_os_str().to_os_string();
-    new_path.push(".new");
-    let new = std::path::PathBuf::from(new_path);
-    if new.exists() {
-        let _ = std::fs::remove_file(new);
-    }
-}
-
 fn main() {
-    sweep_old_update_files();
+    updater::wait_for_parent_pid_from_args();
+    updater::sweep_old_executable();
 
     tracing_subscriber::fmt()
         .with_env_filter(

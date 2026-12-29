@@ -29,6 +29,7 @@ engine-webview2 = { path = "crates/engine-webview2" }
 platform-win = { path = "crates/platform-win" }
 ui-win32 = { path = "crates/ui-win32" }
 importer = { path = "crates/importer" }
+updater = { path = "crates/updater" }
 uuid = { version = "1", features = ["v4", "serde"] }
 url = { version = "2", features = ["serde"] }
 semver = "1"

@@ -47,70 +47,52 @@ jobs:
           & $iscc "/DMyAppVersion=$env:RELEASE_VERSION" "packaging\windows\vela.iss"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Stage release artifacts and checksums
+      - name: Stage release artifacts and SHA256SUMS.txt
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path dist | Out-Null
-          Copy-Item target\release-dist\vela.exe dist\vela.exe
-          Copy-Item target\release-dist\vela-updater.exe dist\vela-updater.exe
-          Copy-Item target\installer\Vela-Setup-x64.exe dist\Vela-Setup-x64.exe
+          $exeName = "vela-$env:RELEASE_VERSION-windows-x64.exe"
+          $zipName = "vela-$env:RELEASE_VERSION-windows-x64-portable.zip"
+          $setupName = "Vela-Setup-x64.exe"
+
+          Copy-Item target\release-dist\vela.exe "dist\$exeName"
+          Copy-Item target\installer\Vela-Setup-x64.exe "dist\$setupName"
 
           $portableDir = "target\portable"
           Remove-Item -Recurse -Force $portableDir -ErrorAction SilentlyContinue
           New-Item -ItemType Directory -Force -Path $portableDir | Out-Null
           Copy-Item target\release-dist\vela.exe $portableDir\
-          Copy-Item target\release-dist\vela-updater.exe $portableDir\
           Copy-Item LICENSE $portableDir\
           Copy-Item README.md $portableDir\
-          Compress-Archive -Path "$portableDir\*" -DestinationPath dist\Vela-Portable-x64.zip -Force
+          Compress-Archive -Path "$portableDir\*" -DestinationPath "dist\$zipName" -Force
 
-          $files = @('vela.exe', 'vela-updater.exe', 'Vela-Setup-x64.exe', 'Vela-Portable-x64.zip')
-          $hashes = @{}
+          $files = @($exeName, $zipName, $setupName)
           $lines = @()
           foreach ($f in $files) {
             $h = (Get-FileHash -Algorithm SHA256 "dist\$f").Hash.ToLowerInvariant()
-            $hashes[$f] = $h
             $lines += "$h  $f"
           }
           $lines | Set-Content -Path dist\SHA256SUMS.txt -Encoding ascii
-
-          $baseUrl = "https://github.com/$env:GITHUB_REPOSITORY/releases/download/$env:RELEASE_TAG"
-          $manifest = [ordered]@{
-            version      = $env:RELEASE_VERSION
-            tag          = $env:RELEASE_TAG
-            published_at = (Get-Date).ToUniversalTime().ToString("o")
-            notes_url    = "https://github.com/$env:GITHUB_REPOSITORY/releases/tag/$env:RELEASE_TAG"
-            windows_x64  = [ordered]@{
-              exe_url         = "$baseUrl/vela.exe"
-              exe_sha256      = $hashes['vela.exe']
-              updater_url     = "$baseUrl/vela-updater.exe"
-              updater_sha256  = $hashes['vela-updater.exe']
-              setup_url       = "$baseUrl/Vela-Setup-x64.exe"
-              setup_sha256    = $hashes['Vela-Setup-x64.exe']
-              portable_url    = "$baseUrl/Vela-Portable-x64.zip"
-              portable_sha256 = $hashes['Vela-Portable-x64.zip']
-            }
-          }
-          $manifest | ConvertTo-Json -Depth 4 | Set-Content -Path dist\latest.json -Encoding utf8
 
       - name: Attest build provenance
         uses: actions/attest-build-provenance@v2
         with:
           subject-path: |
+            dist/vela-*-windows-x64.exe
+            dist/vela-*-windows-x64-portable.zip
             dist/Vela-Setup-x64.exe
-            dist/Vela-Portable-x64.zip
-            dist/vela.exe
-            dist/vela-updater.exe
 
       - name: Publish GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true
+          body: |
+            ---
+
+            If you find Vela useful, you can support the project here: https://buymeacoffee.com/pablors
           files: |
+            dist/vela-*-windows-x64.exe
+            dist/vela-*-windows-x64-portable.zip
             dist/Vela-Setup-x64.exe
-            dist/Vela-Portable-x64.zip
-            dist/vela.exe
-            dist/vela-updater.exe
             dist/SHA256SUMS.txt
-            dist/latest.json

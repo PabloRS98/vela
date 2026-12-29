@@ -15,6 +15,7 @@ engine-webview2.workspace = true
 platform-win.workspace = true
 serde_json.workspace = true
 tracing.workspace = true
+updater.workspace = true
 url.workspace = true
 windows.workspace = true
 windows-core.workspace = true

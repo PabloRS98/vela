@@ -5,7 +5,6 @@
 //! Compact Mode (`Ctrl+B`), 3-state hibernation timer, and open JSON persistence.
 
 use std::cell::RefCell;
-use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
@@ -72,9 +71,9 @@ const CAPTION_BTN_WIDTH_DIP: i32 = 46;
 const HIBERNATION_TIMER_ID: usize = 1;
 const HIBERNATION_INTERVAL_MS: u32 = 30_000;
 const WM_VELA_URL_SUBMIT: u32 = WM_APP + 20;
-const WM_VELA_UPDATE_AVAILABLE: u32 = WM_APP + 21;
-const UPDATE_BANNER_HEIGHT_DIP: i32 = 34;
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const WM_VELA_UPDATE_STATE: u32 = WM_APP + 21;
+const UPDATE_BANNER_HEIGHT_DIP: i32 = 30;
+const SETTINGS_BTN_HEIGHT_DIP: i32 = 32;
 
 const MENU_PIN: usize = 1;
 const MENU_ESSENTIAL: usize = 2;
@@ -169,63 +168,67 @@ enum SidebarHit {
     NewWorkspace,
     Tab(TabId, bool),
     UpdateBanner,
+    SettingsButton,
 }
 
-fn spawn_background_update_check(hwnd_raw: isize, slot: Arc<Mutex<Option<String>>>) {
-    if std::env::var_os("VELA_NO_UPDATE_CHECK").is_some() {
-        return;
-    }
-    let Ok(exe) = std::env::current_exe() else {
-        return;
-    };
-    let Some(dir) = exe.parent() else {
-        return;
-    };
-    if dir.join(".managed").exists() {
-        return;
-    }
-    let updater = dir.join("vela-updater.exe");
-    if !updater.exists() {
-        return;
-    }
+#[derive(Debug, Clone)]
+enum UpdateUiState {
+    Idle,
+    Checking,
+    UpToDate { latest: String },
+    Available(updater::UpdateInfo),
+    Downloading { version: String },
+    Error(String),
+    ReadyToRestart,
+}
 
+fn post_update_state(hwnd_raw: isize, slot: &Arc<Mutex<Option<UpdateUiState>>>, st: UpdateUiState) {
+    if let Ok(mut guard) = slot.lock() {
+        *guard = Some(st);
+        drop(guard);
+        unsafe {
+            let _ = PostMessageW(
+                Some(HWND(hwnd_raw as *mut core::ffi::c_void)),
+                WM_VELA_UPDATE_STATE,
+                WPARAM(0),
+                LPARAM(0),
+            );
+        }
+    }
+}
+
+fn spawn_update_check(hwnd_raw: isize, slot: Arc<Mutex<Option<UpdateUiState>>>) {
+    post_update_state(hwnd_raw, &slot, UpdateUiState::Checking);
     std::thread::spawn(move || {
-        let output = std::process::Command::new(updater)
-            .args(["--check", "--current", env!("CARGO_PKG_VERSION")])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output();
-        let Ok(out) = output else {
-            return;
-        };
-        if out.status.code() != Some(0) {
-            return;
-        }
-        let Ok(val) = serde_json::from_slice::<serde_json::Value>(&out.stdout) else {
-            return;
-        };
-        let available = val
-            .get("update_available")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        let latest = val
-            .get("latest_version")
-            .and_then(|v| v.as_str())
-            .map(str::to_string);
-        if available
-            && let Some(ver) = latest
-            && let Ok(mut guard) = slot.lock()
-        {
-            *guard = Some(ver);
-            drop(guard);
-            unsafe {
-                let _ = PostMessageW(
-                    Some(HWND(hwnd_raw as *mut core::ffi::c_void)),
-                    WM_VELA_UPDATE_AVAILABLE,
-                    WPARAM(0),
-                    LPARAM(0),
-                );
+        let next = match updater::check_for_updates(env!("CARGO_PKG_VERSION")) {
+            Ok(updater::UpdateCheckOutcome::Available(info)) => UpdateUiState::Available(info),
+            Ok(updater::UpdateCheckOutcome::UpToDate { latest, .. }) => {
+                UpdateUiState::UpToDate { latest }
             }
-        }
+            Err(err) => UpdateUiState::Error(err),
+        };
+        post_update_state(hwnd_raw, &slot, next);
+    });
+}
+
+fn spawn_update_apply(
+    hwnd_raw: isize,
+    slot: Arc<Mutex<Option<UpdateUiState>>>,
+    info: updater::UpdateInfo,
+) {
+    post_update_state(
+        hwnd_raw,
+        &slot,
+        UpdateUiState::Downloading {
+            version: info.version.clone(),
+        },
+    );
+    std::thread::spawn(move || {
+        let next = match updater::download_and_apply_update(&info) {
+            Ok(()) => UpdateUiState::ReadyToRestart,
+            Err(err) => UpdateUiState::Error(err),
+        };
+        post_update_state(hwnd_raw, &slot, next);
     });
 }
 
@@ -246,8 +249,10 @@ struct WindowApp {
     small_format: IDWriteTextFormat,
     title_format: IDWriteTextFormat,
     cloaked: bool,
-    available_update: Option<String>,
-    pending_update_version: Arc<Mutex<Option<String>>>,
+    auto_check_updates: bool,
+    settings_open: bool,
+    update_state: UpdateUiState,
+    shared_update_state: Arc<Mutex<Option<UpdateUiState>>>,
 }
 
 impl WindowApp {
@@ -329,8 +334,12 @@ impl WindowApp {
     }
 
     fn save_session(&self) {
-        if let Err(err) = save_session_atomic(&self.session_path, &self.state, &self.search_engine)
-        {
+        if let Err(err) = save_session_atomic(
+            &self.session_path,
+            &self.state,
+            &self.search_engine,
+            self.auto_check_updates,
+        ) {
             tracing::warn!("Failed to save session: {err}");
         }
     }
@@ -618,10 +627,16 @@ impl WindowApp {
             return None;
         }
         let dpi = self.dpi();
-        if self.available_update.is_some() {
-            let rc = self.client_rect();
+        let rc = self.client_rect();
+        let settings_h = scale_dip(SETTINGS_BTN_HEIGHT_DIP, dpi);
+        let settings_top = rc.bottom - settings_h - 8;
+        if y >= settings_top && y <= rc.bottom - 8 && x >= 8 && x <= sidebar_w - 8 {
+            return Some(SidebarHit::SettingsButton);
+        }
+        if matches!(self.update_state, UpdateUiState::Available(_)) {
             let banner_h = scale_dip(UPDATE_BANNER_HEIGHT_DIP, dpi);
-            if y >= rc.bottom - banner_h - 8 && y <= rc.bottom - 8 && x >= 8 && x <= sidebar_w - 8 {
+            let banner_top = settings_top - banner_h - 6;
+            if y >= banner_top && y <= settings_top - 6 && x >= 8 && x <= sidebar_w - 8 {
                 return Some(SidebarHit::UpdateBanner);
             }
         }
@@ -1010,14 +1025,16 @@ impl WindowApp {
                         cursor_y += tab_h + 2.0;
                     }
 
-                    // Optional auto-update pill at bottom of sidebar.
-                    if let Some(ver) = &self.available_update {
+                    // Optional auto-update pill above Settings button.
+                    let settings_h = scale_dip(SETTINGS_BTN_HEIGHT_DIP, dpi) as f32;
+                    let settings_top = height - settings_h - 8.0;
+                    if let UpdateUiState::Available(info) = &self.update_state {
                         let banner_h = scale_dip(UPDATE_BANNER_HEIGHT_DIP, dpi) as f32;
                         let pill = D2D_RECT_F {
                             left: 8.0,
-                            top: height - banner_h - 8.0,
+                            top: settings_top - banner_h - 6.0,
                             right: sidebar_w - 8.0,
-                            bottom: height - 8.0,
+                            bottom: settings_top - 6.0,
                         };
                         rt.FillRoundedRectangle(
                             &D2D1_ROUNDED_RECT {
@@ -1027,7 +1044,7 @@ impl WindowApp {
                             },
                             &act_brush,
                         );
-                        let label = format!("Update to v{ver} ↻");
+                        let label = format!("Update to v{} ↻", info.version);
                         let text: Vec<u16> = label.encode_utf16().collect();
                         rt.DrawText(
                             &text,
@@ -1043,6 +1060,42 @@ impl WindowApp {
                             DWRITE_MEASURING_MODE_NATURAL,
                         );
                     }
+
+                    // Settings button at bottom of sidebar.
+                    let settings_rect = D2D_RECT_F {
+                        left: 8.0,
+                        top: settings_top,
+                        right: sidebar_w - 8.0,
+                        bottom: height - 8.0,
+                    };
+                    if self.settings_open {
+                        rt.FillRoundedRectangle(
+                            &D2D1_ROUNDED_RECT {
+                                rect: settings_rect,
+                                radiusX: 6.0,
+                                radiusY: 6.0,
+                            },
+                            &act_brush,
+                        );
+                    }
+                    let settings_lbl: Vec<u16> = "⚙ Settings".encode_utf16().collect();
+                    rt.DrawText(
+                        &settings_lbl,
+                        &self.text_format,
+                        &D2D_RECT_F {
+                            left: settings_rect.left + 10.0,
+                            top: settings_rect.top,
+                            right: settings_rect.right - 8.0,
+                            bottom: settings_rect.bottom,
+                        },
+                        if self.settings_open {
+                            &txt_brush
+                        } else {
+                            &mut_brush
+                        },
+                        D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                        DWRITE_MEASURING_MODE_NATURAL,
+                    );
 
                     // Sidebar divider.
                     rt.DrawLine(
@@ -1109,6 +1162,232 @@ impl WindowApp {
                             top: 0.0,
                             right: left + btn_w,
                             bottom: toolbar_h,
+                        },
+                        &txt_brush,
+                        D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                        DWRITE_MEASURING_MODE_NATURAL,
+                    );
+                }
+
+                // Native Settings view overlaid in the viewport area when open.
+                if self.settings_open {
+                    let left = sidebar_w + 36.0;
+                    let top = toolbar_h + 28.0;
+                    let panel_w = (width - sidebar_w - 72.0).max(280.0);
+
+                    let hdr: Vec<u16> = format!("Settings — Vela v{}", env!("CARGO_PKG_VERSION"))
+                        .encode_utf16()
+                        .collect();
+                    rt.DrawText(
+                        &hdr,
+                        &self.title_format,
+                        &D2D_RECT_F {
+                            left,
+                            top,
+                            right: left + panel_w - 40.0,
+                            bottom: top + 30.0,
+                        },
+                        &txt_brush,
+                        D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                        DWRITE_MEASURING_MODE_NATURAL,
+                    );
+                    let close_lbl: Vec<u16> = "×".encode_utf16().collect();
+                    rt.DrawText(
+                        &close_lbl,
+                        &self.title_format,
+                        &D2D_RECT_F {
+                            left: left + panel_w - 30.0,
+                            top,
+                            right: left + panel_w,
+                            bottom: top + 30.0,
+                        },
+                        &txt_brush,
+                        D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                        DWRITE_MEASURING_MODE_NATURAL,
+                    );
+
+                    let sec_lbl: Vec<u16> = "UPDATES".encode_utf16().collect();
+                    rt.DrawText(
+                        &sec_lbl,
+                        &self.small_format,
+                        &D2D_RECT_F {
+                            left,
+                            top: top + 46.0,
+                            right: left + panel_w,
+                            bottom: top + 66.0,
+                        },
+                        &mut_brush,
+                        D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                        DWRITE_MEASURING_MODE_NATURAL,
+                    );
+
+                    let status_text = match &self.update_state {
+                        UpdateUiState::Idle => {
+                            format!("Current version: v{}", env!("CARGO_PKG_VERSION"))
+                        }
+                        UpdateUiState::Checking => "Checking for updates…".to_string(),
+                        UpdateUiState::UpToDate { latest } => {
+                            format!("Up to date (v{latest})")
+                        }
+                        UpdateUiState::Available(info) => {
+                            format!("New version available: v{}", info.version)
+                        }
+                        UpdateUiState::Downloading { version } => {
+                            format!("Downloading & verifying v{version}…")
+                        }
+                        UpdateUiState::Error(err) => format!("Error: {err}"),
+                        UpdateUiState::ReadyToRestart => "Restarting to apply update…".to_string(),
+                    };
+                    let st_w: Vec<u16> = status_text.encode_utf16().collect();
+                    rt.DrawText(
+                        &st_w,
+                        &self.text_format,
+                        &D2D_RECT_F {
+                            left,
+                            top: top + 70.0,
+                            right: left + panel_w,
+                            bottom: top + 96.0,
+                        },
+                        &txt_brush,
+                        D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                        DWRITE_MEASURING_MODE_NATURAL,
+                    );
+
+                    let toggle_label: Vec<u16> =
+                        "Check for updates on startup".encode_utf16().collect();
+                    rt.DrawText(
+                        &toggle_label,
+                        &self.text_format,
+                        &D2D_RECT_F {
+                            left,
+                            top: top + 108.0,
+                            right: left + 260.0,
+                            bottom: top + 136.0,
+                        },
+                        &txt_brush,
+                        D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                        DWRITE_MEASURING_MODE_NATURAL,
+                    );
+                    let pill_rect = D2D_RECT_F {
+                        left: left + 270.0,
+                        top: top + 110.0,
+                        right: left + 332.0,
+                        bottom: top + 134.0,
+                    };
+                    rt.FillRoundedRectangle(
+                        &D2D1_ROUNDED_RECT {
+                            rect: pill_rect,
+                            radiusX: 6.0,
+                            radiusY: 6.0,
+                        },
+                        &act_brush,
+                    );
+                    let toggle_state: Vec<u16> = if self.auto_check_updates { "ON" } else { "OFF" }
+                        .encode_utf16()
+                        .collect();
+                    rt.DrawText(
+                        &toggle_state,
+                        &self.small_format,
+                        &D2D_RECT_F {
+                            left: pill_rect.left + 16.0,
+                            top: pill_rect.top,
+                            right: pill_rect.right,
+                            bottom: pill_rect.bottom,
+                        },
+                        &txt_brush,
+                        D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                        DWRITE_MEASURING_MODE_NATURAL,
+                    );
+
+                    let btn_y = top + 154.0;
+                    let btn_h = 34.0;
+                    let mut bx = left;
+
+                    let check_rect = D2D_RECT_F {
+                        left: bx,
+                        top: btn_y,
+                        right: bx + 154.0,
+                        bottom: btn_y + btn_h,
+                    };
+                    rt.FillRoundedRectangle(
+                        &D2D1_ROUNDED_RECT {
+                            rect: check_rect,
+                            radiusX: 6.0,
+                            radiusY: 6.0,
+                        },
+                        &act_brush,
+                    );
+                    let check_lbl: Vec<u16> = "Check for updates".encode_utf16().collect();
+                    rt.DrawText(
+                        &check_lbl,
+                        &self.text_format,
+                        &D2D_RECT_F {
+                            left: check_rect.left + 14.0,
+                            top: check_rect.top,
+                            right: check_rect.right - 6.0,
+                            bottom: check_rect.bottom,
+                        },
+                        &txt_brush,
+                        D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                        DWRITE_MEASURING_MODE_NATURAL,
+                    );
+                    bx += 166.0;
+
+                    if matches!(self.update_state, UpdateUiState::Available(_)) {
+                        let upd_rect = D2D_RECT_F {
+                            left: bx,
+                            top: btn_y,
+                            right: bx + 120.0,
+                            bottom: btn_y + btn_h,
+                        };
+                        rt.FillRoundedRectangle(
+                            &D2D1_ROUNDED_RECT {
+                                rect: upd_rect,
+                                radiusX: 6.0,
+                                radiusY: 6.0,
+                            },
+                            &act_brush,
+                        );
+                        let upd_lbl: Vec<u16> = "Update now".encode_utf16().collect();
+                        rt.DrawText(
+                            &upd_lbl,
+                            &self.text_format,
+                            &D2D_RECT_F {
+                                left: upd_rect.left + 16.0,
+                                top: upd_rect.top,
+                                right: upd_rect.right - 6.0,
+                                bottom: upd_rect.bottom,
+                            },
+                            &txt_brush,
+                            D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                            DWRITE_MEASURING_MODE_NATURAL,
+                        );
+                        bx += 132.0;
+                    }
+
+                    let gh_rect = D2D_RECT_F {
+                        left: bx,
+                        top: btn_y,
+                        right: bx + 136.0,
+                        bottom: btn_y + btn_h,
+                    };
+                    rt.FillRoundedRectangle(
+                        &D2D1_ROUNDED_RECT {
+                            rect: gh_rect,
+                            radiusX: 6.0,
+                            radiusY: 6.0,
+                        },
+                        &act_brush,
+                    );
+                    let gh_lbl: Vec<u16> = "View on GitHub".encode_utf16().collect();
+                    rt.DrawText(
+                        &gh_lbl,
+                        &self.text_format,
+                        &D2D_RECT_F {
+                            left: gh_rect.left + 14.0,
+                            top: gh_rect.top,
+                            right: gh_rect.right - 6.0,
+                            bottom: gh_rect.bottom,
                         },
                         &txt_brush,
                         D2D1_DRAW_TEXT_OPTIONS_CLIP,
@@ -1191,49 +1470,112 @@ impl WindowApp {
             }
         }
 
+        if self.settings_open && x >= sidebar_w && y >= toolbar_h {
+            self.handle_settings_click(x, y);
+            return;
+        }
+
         if let Some(hit) = self.hit_test_sidebar(x, y) {
             match hit {
                 SidebarHit::Workspace(ws_id) => {
                     self.switch_workspace_by_id(ws_id);
                 }
                 SidebarHit::NewWorkspace => self.create_and_switch_workspace(),
-                SidebarHit::UpdateBanner => self.trigger_self_update(),
+                SidebarHit::UpdateBanner => self.set_settings_open(true),
+                SidebarHit::SettingsButton => self.set_settings_open(!self.settings_open),
                 SidebarHit::Tab(id, close_clicked) => {
                     if close_clicked {
                         self.close_tab(id);
                     } else {
+                        self.set_settings_open(false);
                         self.select_tab(id);
                     }
                 }
             }
         }
     }
-    fn trigger_self_update(&mut self) {
-        let Ok(exe) = std::env::current_exe() else {
-            return;
-        };
-        let Some(dir) = exe.parent() else {
-            return;
-        };
-        let updater = dir.join("vela-updater.exe");
-        if !updater.exists() {
+
+    fn set_settings_open(&mut self, open: bool) {
+        if self.settings_open == open {
             return;
         }
-        let spawned = std::process::Command::new(updater)
-            .args([
-                "--apply",
-                "--pid",
-                &std::process::id().to_string(),
-                "--target",
-                &exe.to_string_lossy(),
-                "--current",
-                env!("CARGO_PKG_VERSION"),
-            ])
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn();
-        if spawned.is_ok() {
-            unsafe {
-                let _ = DestroyWindow(self.hwnd);
+        self.settings_open = open;
+        if let Some(active_id) = self.state.active_tab_id
+            && let Some(tab) = self.engine.borrow().tab(active_id)
+        {
+            tab.set_visible(!open);
+        }
+        self.invalidate();
+    }
+
+    fn handle_settings_click(&mut self, x: i32, y: i32) {
+        let dpi = self.dpi();
+        let rc = self.client_rect();
+        let sidebar_w = self.sidebar_width_px() as f32;
+        let toolbar_h = scale_dip(TOOLBAR_HEIGHT_DIP, dpi) as f32;
+        let width = rc.right as f32;
+        let left = sidebar_w + 36.0;
+        let top = toolbar_h + 28.0;
+        let panel_w = (width - sidebar_w - 72.0).max(280.0);
+        let xf = x as f32;
+        let yf = y as f32;
+
+        if xf >= left + panel_w - 34.0
+            && xf <= left + panel_w + 4.0
+            && yf >= top
+            && yf <= top + 32.0
+        {
+            self.set_settings_open(false);
+            return;
+        }
+
+        if xf >= left + 270.0 && xf <= left + 332.0 && yf >= top + 108.0 && yf <= top + 136.0 {
+            self.auto_check_updates = !self.auto_check_updates;
+            self.save_session();
+            self.invalidate();
+            return;
+        }
+
+        let btn_y = top + 154.0;
+        let btn_h = 34.0;
+        if yf < btn_y || yf > btn_y + btn_h {
+            return;
+        }
+        let mut bx = left;
+
+        if xf >= bx && xf <= bx + 154.0 {
+            if !matches!(
+                self.update_state,
+                UpdateUiState::Checking | UpdateUiState::Downloading { .. }
+            ) {
+                self.update_state = UpdateUiState::Checking;
+                spawn_update_check(self.hwnd.0 as isize, Arc::clone(&self.shared_update_state));
+                self.invalidate();
+            }
+            return;
+        }
+        bx += 166.0;
+
+        if let UpdateUiState::Available(info) = self.update_state.clone() {
+            if xf >= bx && xf <= bx + 120.0 {
+                spawn_update_apply(
+                    self.hwnd.0 as isize,
+                    Arc::clone(&self.shared_update_state),
+                    info,
+                );
+                return;
+            }
+            bx += 132.0;
+        }
+
+        if xf >= bx && xf <= bx + 136.0 {
+            let target_url = match &self.update_state {
+                UpdateUiState::Available(info) => info.html_url.clone(),
+                _ => updater::GITHUB_RELEASES_URL.to_string(),
+            };
+            self.set_settings_open(false);
+            if let Ok(parsed) = Url::parse(&target_url) {
+                self.open_new_tab(Some(parsed), false);
             }
         }
     }
@@ -1364,11 +1706,11 @@ pub fn run_window() -> Result<(), String> {
     }
 
     let session_path = default_session_path();
-    let (state, search_engine) = load_session(&session_path)
-        .unwrap_or_else(|| (BrowserState::new(), SearchEngine::default()));
+    let (state, search_engine, auto_check_updates) = load_session(&session_path)
+        .unwrap_or_else(|| (BrowserState::new(), SearchEngine::default(), true));
 
     let engine = Rc::new(RefCell::new(WebView2Host::new(hwnd)));
-    let pending_update_version = Arc::new(Mutex::new(None));
+    let shared_update_state = Arc::new(Mutex::new(None));
     let app = Box::new(WindowApp {
         hwnd,
         url_edit,
@@ -1386,8 +1728,10 @@ pub fn run_window() -> Result<(), String> {
         small_format,
         title_format,
         cloaked: true,
-        available_update: None,
-        pending_update_version: Arc::clone(&pending_update_version),
+        auto_check_updates,
+        settings_open: false,
+        update_state: UpdateUiState::Idle,
+        shared_update_state: Arc::clone(&shared_update_state),
     });
 
     unsafe {
@@ -1404,7 +1748,9 @@ pub fn run_window() -> Result<(), String> {
         );
     }
 
-    spawn_background_update_check(hwnd.0 as isize, pending_update_version);
+    if auto_check_updates && std::env::var_os("VELA_NO_UPDATE_CHECK").is_none() {
+        spawn_update_check(hwnd.0 as isize, shared_update_state);
+    }
 
     if let Err(err) = WebView2Host::init_environment(engine) {
         tracing::error!("Failed to initialize WebView2 environment: {err}");
@@ -1561,12 +1907,18 @@ unsafe extern "system" fn wnd_proc(
                 app.navigate_from_url_bar();
                 LRESULT(0)
             }
-            WM_VELA_UPDATE_AVAILABLE => {
-                if let Ok(mut guard) = app.pending_update_version.lock()
-                    && let Some(ver) = guard.take()
+            WM_VELA_UPDATE_STATE => {
+                if let Ok(mut guard) = app.shared_update_state.lock()
+                    && let Some(next) = guard.take()
                 {
-                    app.available_update = Some(ver);
+                    let should_close = matches!(next, UpdateUiState::ReadyToRestart);
+                    app.update_state = next;
                     app.invalidate();
+                    if should_close {
+                        unsafe {
+                            let _ = DestroyWindow(app.hwnd);
+                        }
+                    }
                 }
                 LRESULT(0)
             }

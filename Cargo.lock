@@ -23,6 +23,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "ui-win32",
+ "updater",
  "url",
  "windows",
 ]
@@ -681,6 +682,7 @@ dependencies = [
  "platform-win",
  "serde_json",
  "tracing",
+ "updater",
  "url",
  "windows",
  "windows-core",

@@ -8,6 +8,9 @@ authors.workspace = true
 [lints]
 workspace = true
 
+[lib]
+path = "src/lib.rs"
+
 [[bin]]
 name = "vela-updater"
 path = "src/main.rs"
