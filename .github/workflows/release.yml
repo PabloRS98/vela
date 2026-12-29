@@ -1,0 +1,116 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+
+jobs:
+  release-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Determine version
+        shell: pwsh
+        run: |
+          $tag = if ($env:GITHUB_REF_TYPE -eq 'tag') { $env:GITHUB_REF_NAME } else { 'v0.1.0' }
+          $ver = $tag.TrimStart('v')
+          "RELEASE_TAG=$tag" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "RELEASE_VERSION=$ver" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      - name: Run tests
+        run: cargo test --workspace
+
+      - name: Build release-dist binaries
+        run: cargo build --workspace --profile release-dist
+
+      - name: Build Inno Setup installer
+        shell: pwsh
+        run: |
+          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup -y --no-progress
+          }
+          & $iscc "/DMyAppVersion=$env:RELEASE_VERSION" "packaging\windows\vela.iss"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Stage release artifacts and checksums
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item target\release-dist\vela.exe dist\vela.exe
+          Copy-Item target\release-dist\vela-updater.exe dist\vela-updater.exe
+          Copy-Item target\installer\Vela-Setup-x64.exe dist\Vela-Setup-x64.exe
+
+          $portableDir = "target\portable"
+          Remove-Item -Recurse -Force $portableDir -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Force -Path $portableDir | Out-Null
+          Copy-Item target\release-dist\vela.exe $portableDir\
+          Copy-Item target\release-dist\vela-updater.exe $portableDir\
+          Copy-Item LICENSE $portableDir\
+          Copy-Item README.md $portableDir\
+          Compress-Archive -Path "$portableDir\*" -DestinationPath dist\Vela-Portable-x64.zip -Force
+
+          $files = @('vela.exe', 'vela-updater.exe', 'Vela-Setup-x64.exe', 'Vela-Portable-x64.zip')
+          $hashes = @{}
+          $lines = @()
+          foreach ($f in $files) {
+            $h = (Get-FileHash -Algorithm SHA256 "dist\$f").Hash.ToLowerInvariant()
+            $hashes[$f] = $h
+            $lines += "$h  $f"
+          }
+          $lines | Set-Content -Path dist\SHA256SUMS.txt -Encoding ascii
+
+          $baseUrl = "https://github.com/$env:GITHUB_REPOSITORY/releases/download/$env:RELEASE_TAG"
+          $manifest = [ordered]@{
+            version      = $env:RELEASE_VERSION
+            tag          = $env:RELEASE_TAG
+            published_at = (Get-Date).ToUniversalTime().ToString("o")
+            notes_url    = "https://github.com/$env:GITHUB_REPOSITORY/releases/tag/$env:RELEASE_TAG"
+            windows_x64  = [ordered]@{
+              exe_url         = "$baseUrl/vela.exe"
+              exe_sha256      = $hashes['vela.exe']
+              updater_url     = "$baseUrl/vela-updater.exe"
+              updater_sha256  = $hashes['vela-updater.exe']
+              setup_url       = "$baseUrl/Vela-Setup-x64.exe"
+              setup_sha256    = $hashes['Vela-Setup-x64.exe']
+              portable_url    = "$baseUrl/Vela-Portable-x64.zip"
+              portable_sha256 = $hashes['Vela-Portable-x64.zip']
+            }
+          }
+          $manifest | ConvertTo-Json -Depth 4 | Set-Content -Path dist\latest.json -Encoding utf8
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            dist/Vela-Setup-x64.exe
+            dist/Vela-Portable-x64.zip
+            dist/vela.exe
+            dist/vela-updater.exe
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/Vela-Setup-x64.exe
+            dist/Vela-Portable-x64.zip
+            dist/vela.exe
+            dist/vela-updater.exe
+            dist/SHA256SUMS.txt
+            dist/latest.json

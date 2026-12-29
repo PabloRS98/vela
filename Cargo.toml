@@ -1,0 +1,83 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/browser-core",
+    "crates/engine-api",
+    "crates/engine-webview2",
+    "crates/platform-win",
+    "crates/ui-win32",
+    "crates/importer",
+    "crates/app",
+    "crates/updater",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+authors = ["Vela Browser Contributors"]
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+type_complexity = "allow"
+too_many_arguments = "allow"
+
+[workspace.dependencies]
+engine-api = { path = "crates/engine-api" }
+browser-core = { path = "crates/browser-core" }
+engine-webview2 = { path = "crates/engine-webview2" }
+platform-win = { path = "crates/platform-win" }
+ui-win32 = { path = "crates/ui-win32" }
+importer = { path = "crates/importer" }
+uuid = { version = "1", features = ["v4", "serde"] }
+url = { version = "2", features = ["serde"] }
+semver = "1"
+sha2 = "0.10"
+thiserror = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+webview2-com = "0.38"
+windows = { version = "0.61", features = [
+    "Foundation_Numerics",
+    "Win32_Foundation",
+    "Win32_Graphics_Direct2D",
+    "Win32_Graphics_Direct2D_Common",
+    "Win32_Graphics_DirectWrite",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Gdi",
+    "Win32_Networking_WinHttp",
+    "Win32_System_Com",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Registry",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_UI_Controls",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+windows-core = "0.61"
+windows-numerics = "0.2"
+
+# Faster debug builds and smaller symbols on Windows.
+[profile.dev]
+debug = "line-tables-only"
+
+# Keep `panic = "unwind"` so FFI/COM callbacks can catch panics with
+# `std::panic::catch_unwind` instead of unwinding across C++/COM frames.
+[profile.release]
+opt-level = 3
+lto = "thin"
+panic = "unwind"
+
+# Smaller, maximally optimized binary for GitHub Releases.
+[profile.release-dist]
+inherits = "release"
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+strip = "symbols"

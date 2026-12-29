@@ -1,0 +1,18 @@
+[package]
+name = "engine-webview2"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+engine-api.workspace = true
+platform-win.workspace = true
+tracing.workspace = true
+url.workspace = true
+webview2-com.workspace = true
+windows.workspace = true
+windows-core.workspace = true

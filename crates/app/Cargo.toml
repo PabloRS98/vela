@@ -1,0 +1,25 @@
+[package]
+name = "app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "vela"
+path = "src/main.rs"
+
+[dependencies]
+browser-core.workspace = true
+engine-api.workspace = true
+engine-webview2.workspace = true
+importer.workspace = true
+platform-win.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+ui-win32.workspace = true
+url.workspace = true
+windows.workspace = true

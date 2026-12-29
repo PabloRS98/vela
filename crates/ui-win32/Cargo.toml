@@ -1,0 +1,21 @@
+[package]
+name = "ui-win32"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+browser-core.workspace = true
+engine-api.workspace = true
+engine-webview2.workspace = true
+platform-win.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+url.workspace = true
+windows.workspace = true
+windows-core.workspace = true
+windows-numerics.workspace = true
