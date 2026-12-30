@@ -1,8 +1,22 @@
 # Vela Browser
 
-> **Status:** Pre-Phase 0 — Architecture & specification complete. No external dependencies installed or source implementation started yet.
+[![CI](https://github.com/PabloRS98/vela/actions/workflows/ci.yml/badge.svg)](https://github.com/PabloRS98/vela/actions/workflows/ci.yml)
+[![Release](https://github.com/PabloRS98/vela/actions/workflows/release.yml/badge.svg)](https://github.com/PabloRS98/vela/releases/latest)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![Website](https://img.shields.io/badge/web-pablors.net-111827)](https://pablors.net)
+[![Buy Me a Coffee](https://img.shields.io/badge/Buy%20Me%20a%20Coffee-pablors-FFDD00?logo=buy-me-a-coffee&logoColor=black)](https://buymeacoffee.com/pablors)
+
+> **Status:** Early development (`v0.1.1`) — Windows 11 native build available via GitHub Releases. macOS and Linux backends are planned.
 
 **Español:** [README.es.md](README.es.md)
+
+## Download
+
+| Platform | Status | Download |
+| --- | --- | --- |
+| **Windows 11 (x64)** | Available (`.exe`, setup, portable `.zip` + `SHA256SUMS.txt`) | [Latest Release](https://github.com/PabloRS98/vela/releases/latest) |
+| **macOS 14+** | Planned (`engine-wkwebview`) | — |
+| **Linux** | Planned (`engine-webkitgtk` / CEF) | — |
 
 Vela is an open source (MIT), ultralight desktop web browser for **Windows 11** written in **Rust**, designed from day one to port cleanly to **macOS** and **Linux** without rewriting the core.
 
@@ -28,6 +42,12 @@ Vela decouples all browser state and product logic inside a platform-agnostic `b
 - [Architecture & Technical Decisions](docs/architecture.md)
 - [Privacy & Threat Model](docs/privacy-model.md)
 - [License & Third-Party Notices](LICENSE)
+
+## Support
+
+Vela is free and open source. More projects at [pablors.net](https://pablors.net). If you find it useful:
+
+[![Buy Me a Coffee](https://img.shields.io/badge/Buy%20Me%20a%20Coffee-pablors-FFDD00?style=for-the-badge&logo=buy-me-a-coffee&logoColor=black)](https://buymeacoffee.com/pablors)
 
 ## License
 

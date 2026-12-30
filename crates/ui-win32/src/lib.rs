@@ -23,7 +23,8 @@ use engine_webview2::{
 };
 use platform_win::{
     apply_dark_mode, apply_mica_alt, apply_rounded_corners, available_commit_mb, catch_ffi_panic,
-    handle_nccalcsize, handle_nchittest, is_system_dark_mode, scale_dip, set_window_cloaked,
+    extend_frame_for_custom_titlebar, handle_nccalcsize, handle_nchittest, is_system_dark_mode,
+    scale_dip, set_window_cloaked,
 };
 use url::Url;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -36,7 +37,8 @@ use windows::Win32::Graphics::Direct2D::{
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
     DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_MEASURING_MODE_NATURAL,
-    DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat,
+    DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_WORD_WRAPPING_NO_WRAP, DWriteCreateFactory,
+    IDWriteFactory, IDWriteTextFormat,
 };
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, ClientToScreen, CreateSolidBrush, EndPaint, HBRUSH, HDC, InvalidateRect,
@@ -52,12 +54,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
     DestroyWindow, DispatchMessageW, ES_AUTOHSCROLL, GetClientRect, GetMessageW, GetWindowLongPtrW,
     GetWindowTextLengthW, GetWindowTextW, HTMAXBUTTON, IDC_ARROW, IsZoomed, KillTimer, LoadCursorW,
     MF_STRING, MSG, PostMessageW, PostQuitMessage, RegisterClassW, SW_MAXIMIZE, SW_MINIMIZE,
-    SW_RESTORE, SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW, SetTimer, SetWindowLongPtrW,
-    SetWindowPos, SetWindowTextW, ShowWindow, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu,
-    TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CHAR, WM_CTLCOLOREDIT, WM_DESTROY,
-    WM_DPICHANGED, WM_KEYDOWN, WM_LBUTTONDOWN, WM_NCCALCSIZE, WM_NCHITTEST, WM_NCLBUTTONDOWN,
-    WM_PAINT, WM_RBUTTONUP, WM_SIZE, WM_TIMER, WNDCLASSW, WS_CHILD, WS_CLIPCHILDREN,
-    WS_CLIPSIBLINGS, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+    SW_RESTORE, SW_SHOW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SendMessageW, SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow,
+    TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WINDOW_EX_STYLE,
+    WINDOW_STYLE, WM_APP, WM_CHAR, WM_CTLCOLOREDIT, WM_DESTROY, WM_DPICHANGED, WM_KEYDOWN,
+    WM_LBUTTONDOWN, WM_NCCALCSIZE, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_NCLBUTTONUP, WM_PAINT,
+    WM_RBUTTONUP, WM_SIZE, WM_TIMER, WNDCLASSW, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS,
+    WS_OVERLAPPEDWINDOW, WS_VISIBLE,
 };
 use windows_core::{HSTRING, PCWSTR, w};
 use windows_numerics::Vector2;
@@ -1221,9 +1224,20 @@ impl WindowApp {
                         DWRITE_MEASURING_MODE_NATURAL,
                     );
 
+                    let disabled_reason = std::env::current_exe()
+                        .ok()
+                        .and_then(|p| updater::self_update_disabled_reason(&p));
+
                     let status_text = match &self.update_state {
                         UpdateUiState::Idle => {
-                            format!("Current version: v{}", env!("CARGO_PKG_VERSION"))
+                            if let Some(reason) = disabled_reason {
+                                format!(
+                                    "Current version: v{} · Self-update disabled ({reason})",
+                                    env!("CARGO_PKG_VERSION")
+                                )
+                            } else {
+                                format!("Current version: v{}", env!("CARGO_PKG_VERSION"))
+                            }
                         }
                         UpdateUiState::Checking => "Checking for updates…".to_string(),
                         UpdateUiState::UpToDate { latest } => {
@@ -1333,7 +1347,9 @@ impl WindowApp {
                     );
                     bx += 166.0;
 
-                    if matches!(self.update_state, UpdateUiState::Available(_)) {
+                    if disabled_reason.is_none()
+                        && matches!(self.update_state, UpdateUiState::Available(_))
+                    {
                         let upd_rect = D2D_RECT_F {
                             left: bx,
                             top: btn_y,
@@ -1388,6 +1404,102 @@ impl WindowApp {
                             top: gh_rect.top,
                             right: gh_rect.right - 6.0,
                             bottom: gh_rect.bottom,
+                        },
+                        &txt_brush,
+                        D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                        DWRITE_MEASURING_MODE_NATURAL,
+                    );
+
+                    // About section with website and Buy Me a Coffee links.
+                    let about_top = top + 210.0;
+                    let about_hdr: Vec<u16> = "ABOUT".encode_utf16().collect();
+                    rt.DrawText(
+                        &about_hdr,
+                        &self.small_format,
+                        &D2D_RECT_F {
+                            left,
+                            top: about_top,
+                            right: left + panel_w,
+                            bottom: about_top + 20.0,
+                        },
+                        &mut_brush,
+                        D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                        DWRITE_MEASURING_MODE_NATURAL,
+                    );
+                    let about_txt: Vec<u16> = format!(
+                        "Vela Browser · MIT License · {} · {}",
+                        updater::WEBSITE_URL,
+                        updater::BUY_ME_A_COFFEE_URL
+                    )
+                    .encode_utf16()
+                    .collect();
+                    rt.DrawText(
+                        &about_txt,
+                        &self.text_format,
+                        &D2D_RECT_F {
+                            left,
+                            top: about_top + 24.0,
+                            right: left + panel_w,
+                            bottom: about_top + 48.0,
+                        },
+                        &txt_brush,
+                        D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                        DWRITE_MEASURING_MODE_NATURAL,
+                    );
+
+                    let link_y = about_top + 56.0;
+                    let web_rect = D2D_RECT_F {
+                        left,
+                        top: link_y,
+                        right: left + 124.0,
+                        bottom: link_y + btn_h,
+                    };
+                    rt.FillRoundedRectangle(
+                        &D2D1_ROUNDED_RECT {
+                            rect: web_rect,
+                            radiusX: 6.0,
+                            radiusY: 6.0,
+                        },
+                        &act_brush,
+                    );
+                    let web_lbl: Vec<u16> = "pablors.net".encode_utf16().collect();
+                    rt.DrawText(
+                        &web_lbl,
+                        &self.text_format,
+                        &D2D_RECT_F {
+                            left: web_rect.left + 16.0,
+                            top: web_rect.top,
+                            right: web_rect.right - 6.0,
+                            bottom: web_rect.bottom,
+                        },
+                        &txt_brush,
+                        D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                        DWRITE_MEASURING_MODE_NATURAL,
+                    );
+
+                    let bmc_rect = D2D_RECT_F {
+                        left: left + 136.0,
+                        top: link_y,
+                        right: left + 296.0,
+                        bottom: link_y + btn_h,
+                    };
+                    rt.FillRoundedRectangle(
+                        &D2D1_ROUNDED_RECT {
+                            rect: bmc_rect,
+                            radiusX: 6.0,
+                            radiusY: 6.0,
+                        },
+                        &act_brush,
+                    );
+                    let bmc_lbl: Vec<u16> = "Buy Me a Coffee".encode_utf16().collect();
+                    rt.DrawText(
+                        &bmc_lbl,
+                        &self.text_format,
+                        &D2D_RECT_F {
+                            left: bmc_rect.left + 18.0,
+                            top: bmc_rect.top,
+                            right: bmc_rect.right - 6.0,
+                            bottom: bmc_rect.bottom,
                         },
                         &txt_brush,
                         D2D1_DRAW_TEXT_OPTIONS_CLIP,
@@ -1536,8 +1648,29 @@ impl WindowApp {
             return;
         }
 
+        let disabled_reason = std::env::current_exe()
+            .ok()
+            .and_then(|p| updater::self_update_disabled_reason(&p));
+
         let btn_y = top + 154.0;
         let btn_h = 34.0;
+        let link_y = top + 266.0;
+        if yf >= link_y && yf <= link_y + btn_h {
+            if xf >= left && xf <= left + 124.0 {
+                self.set_settings_open(false);
+                if let Ok(parsed) = Url::parse(updater::WEBSITE_URL) {
+                    self.open_new_tab(Some(parsed), false);
+                }
+                return;
+            }
+            if xf >= left + 136.0 && xf <= left + 296.0 {
+                self.set_settings_open(false);
+                if let Ok(parsed) = Url::parse(updater::BUY_ME_A_COFFEE_URL) {
+                    self.open_new_tab(Some(parsed), false);
+                }
+                return;
+            }
+        }
         if yf < btn_y || yf > btn_y + btn_h {
             return;
         }
@@ -1556,7 +1689,9 @@ impl WindowApp {
         }
         bx += 166.0;
 
-        if let UpdateUiState::Available(info) = self.update_state.clone() {
+        if disabled_reason.is_none()
+            && let UpdateUiState::Available(info) = self.update_state.clone()
+        {
             if xf >= bx && xf <= bx + 120.0 {
                 spawn_update_apply(
                     self.hwnd.0 as isize,
@@ -1578,6 +1713,29 @@ impl WindowApp {
                 self.open_new_tab(Some(parsed), false);
             }
         }
+    }
+    fn is_toolbar_interactive_x(&self, x: i32) -> bool {
+        let dpi = self.dpi();
+        let rc = self.client_rect();
+        let sidebar_w = self.sidebar_width_px();
+        let btn_w = scale_dip(CAPTION_BTN_WIDTH_DIP, dpi);
+        let nav_btn_w = scale_dip(32, dpi);
+        let nav_start = sidebar_w + 6;
+
+        // Minimize button (maximize is handled via HTMAXBUTTON for Snap Layouts).
+        if x >= rc.right - btn_w * 3 && x < rc.right - btn_w * 2 {
+            return true;
+        }
+        // Close button.
+        if x >= rc.right - btn_w {
+            return true;
+        }
+        // Sidebar quick-action buttons (ephemeral + new tab).
+        if !self.sidebar_collapsed && x >= sidebar_w - 64 && x < sidebar_w {
+            return true;
+        }
+        // Toolbar navigation buttons (sidebar toggle, back, forward, reload).
+        x >= nav_start && x < nav_start + nav_btn_w * 4
     }
 }
 
@@ -1620,6 +1778,7 @@ pub fn run_window() -> Result<(), String> {
     apply_dark_mode(hwnd, dark_mode);
     apply_mica_alt(hwnd);
     apply_rounded_corners(hwnd);
+    extend_frame_for_custom_titlebar(hwnd);
 
     let url_edit = unsafe {
         CreateWindowExW(
@@ -1671,6 +1830,7 @@ pub fn run_window() -> Result<(), String> {
     .map_err(|e| e.to_string())?;
     unsafe {
         let _ = text_format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        let _ = text_format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
     }
 
     let small_format = unsafe {
@@ -1687,6 +1847,7 @@ pub fn run_window() -> Result<(), String> {
     .map_err(|e| e.to_string())?;
     unsafe {
         let _ = small_format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        let _ = small_format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
     }
 
     let title_format = unsafe {
@@ -1703,6 +1864,7 @@ pub fn run_window() -> Result<(), String> {
     .map_err(|e| e.to_string())?;
     unsafe {
         let _ = title_format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        let _ = title_format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
     }
 
     let session_path = default_session_path();
@@ -1746,9 +1908,24 @@ pub fn run_window() -> Result<(), String> {
             HIBERNATION_INTERVAL_MS,
             None,
         );
+        let _ = SetWindowPos(
+            hwnd,
+            None,
+            0,
+            0,
+            0,
+            0,
+            SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+        );
     }
 
-    if auto_check_updates && std::env::var_os("VELA_NO_UPDATE_CHECK").is_none() {
+    let disabled_reason = std::env::current_exe()
+        .ok()
+        .and_then(|p| updater::self_update_disabled_reason(&p));
+    if auto_check_updates
+        && disabled_reason.is_none()
+        && std::env::var_os("VELA_NO_UPDATE_CHECK").is_none()
+    {
         spawn_update_check(hwnd.0 as isize, shared_update_state);
     }
 
@@ -1759,6 +1936,7 @@ pub fn run_window() -> Result<(), String> {
     unsafe {
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = UpdateWindow(hwnd);
+        updater::confirm_update_started();
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
@@ -1804,6 +1982,13 @@ unsafe extern "system" fn wnd_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     catch_ffi_panic(unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }, || {
+        if msg == WM_NCCALCSIZE {
+            if let Some(res) = unsafe { handle_nccalcsize(hwnd, wparam, lparam) } {
+                return res;
+            }
+            return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+        }
+
         let ptr = unsafe {
             GetWindowLongPtrW(hwnd, windows::Win32::UI::WindowsAndMessaging::GWLP_USERDATA)
                 as *mut WindowApp
@@ -1814,19 +1999,27 @@ unsafe extern "system" fn wnd_proc(
         let app = unsafe { &mut *ptr };
 
         match msg {
-            WM_NCCALCSIZE => {
-                if let Some(res) = unsafe { handle_nccalcsize(hwnd, wparam, lparam) } {
-                    return res;
-                }
-                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
-            }
             WM_NCHITTEST => {
                 let dpi = app.dpi();
                 let caption_h = scale_dip(TOOLBAR_HEIGHT_DIP, dpi);
                 let max_btn = app.max_button_rect();
-                unsafe { handle_nchittest(hwnd, wparam, lparam, max_btn, caption_h) }
+                unsafe {
+                    handle_nchittest(hwnd, wparam, lparam, max_btn, caption_h, |x| {
+                        app.is_toolbar_interactive_x(x)
+                    })
+                }
             }
             WM_NCLBUTTONDOWN if wparam.0 as u32 == HTMAXBUTTON => LRESULT(0),
+            WM_NCLBUTTONUP if wparam.0 as u32 == HTMAXBUTTON => {
+                unsafe {
+                    if IsZoomed(hwnd).as_bool() {
+                        let _ = ShowWindow(hwnd, SW_RESTORE);
+                    } else {
+                        let _ = ShowWindow(hwnd, SW_MAXIMIZE);
+                    }
+                }
+                LRESULT(0)
+            }
             WM_SIZE => {
                 if let Some(rt) = &app.render_target {
                     let rc = app.client_rect();

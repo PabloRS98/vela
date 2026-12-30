@@ -1,8 +1,22 @@
 # Vela Browser
 
-> **Estado:** Pre-Fase 0 — Arquitectura y especificación cerradas. Todavía no se han instalado dependencias externas ni se ha iniciado la implementación de código.
+[![CI](https://github.com/PabloRS98/vela/actions/workflows/ci.yml/badge.svg)](https://github.com/PabloRS98/vela/actions/workflows/ci.yml)
+[![Release](https://github.com/PabloRS98/vela/actions/workflows/release.yml/badge.svg)](https://github.com/PabloRS98/vela/releases/latest)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![Website](https://img.shields.io/badge/web-pablors.net-111827)](https://pablors.net)
+[![Buy Me a Coffee](https://img.shields.io/badge/Buy%20Me%20a%20Coffee-pablors-FFDD00?logo=buy-me-a-coffee&logoColor=black)](https://buymeacoffee.com/pablors)
+
+> **Estado:** Desarrollo temprano (`v0.1.1`) — compilación nativa para Windows 11 disponible en GitHub Releases. Los backends de macOS y Linux están planificados.
 
 **English:** [README.md](README.md)
+
+## Descargas
+
+| Plataforma | Estado | Descarga |
+| --- | --- | --- |
+| **Windows 11 (x64)** | Disponible (`.exe`, instalador, `.zip` portable + `SHA256SUMS.txt`) | [Última versión](https://github.com/PabloRS98/vela/releases/latest) |
+| **macOS 14+** | Planificado (`engine-wkwebview`) | — |
+| **Linux** | Planificado (`engine-webkitgtk` / CEF) | — |
 
 Vela es un navegador web de escritorio open source (MIT) y ultraligero para **Windows 11** escrito en **Rust**, diseñado desde el primer día para portarse limpiamente a **macOS** y **Linux** sin reescribir el núcleo.
 
@@ -28,6 +42,12 @@ Vela desacopla todo el estado y la lógica de producto en un crate `browser-core
 - [Arquitectura y decisiones técnicas](docs/architecture.md) *(en inglés)*
 - [Modelo de privacidad y amenazas](docs/privacy-model.md) *(en inglés)*
 - [Licencia y avisos de terceros](LICENSE)
+
+## Apoyar el proyecto
+
+Vela es gratuito y open source. Más proyectos en [pablors.net](https://pablors.net). Si te resulta útil:
+
+[![Buy Me a Coffee](https://img.shields.io/badge/Buy%20Me%20a%20Coffee-pablors-FFDD00?style=for-the-badge&logo=buy-me-a-coffee&logoColor=black)](https://buymeacoffee.com/pablors)
 
 ## Licencia
 

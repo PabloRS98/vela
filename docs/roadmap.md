@@ -43,13 +43,18 @@ This roadmap defines the phased plan for **Vela Browser** (`vela`), a Windows-fi
 - **1-Click Ephemeral Session:** Temporary `temp` container (`Ctrl+Shift+E`) purged on close.
 - **2-Pane Split View:** Side-by-side tabs (`Ctrl+Shift+S` or drag-to-edge) with atomic `BeginDeferWindowPos` resizing.
 - **Command Palette (`Ctrl+K`, configurable) & Local FTS5:** Owned `WS_POPUP` floating palette searching tabs, workspaces, bookmarks, history, commands, and full-text visited page content (SQLite FTS5, normal mode only — disabled in ephemeral sessions).
+  - Single-character prefixes: `>` actions, `@` open tabs, `/` history & bookmarks, `?` forced web search.
+  - Keyboard ergonomics: `↑`/`↓` or `Ctrl+N`/`Ctrl+P`, `Shift+Enter` to open in background, cascading `Esc`, IME-safe.
+  - Clean density: 1 line per result, max 7 rows, `kbd` shortcut badge shown only on the active row.
+- **Native Markdown / Obsidian Clipper (`Alt+Shift+O`, opt-in):** Zero-dependency clipper that extracts active selection, articles, threads, or clean bookmarks from the current tab, strips sensitive/tracking URL parameters (`token`, `secret`, `api_key`, `utm_*`), and writes clean YAML-frontmatter Markdown notes atomically to a user-configured local vault/folder (with `obsidian://new` fallback).
 - **Glance / Quick Peek (`Alt+Click`) & External Mini-Window:** Modal preview promotable to a full tab, plus lightweight ephemeral windows for external OS links (both rendered as owned `WS_POPUP` windows with Acrylic to bypass Win32 airspace).
 - **Aggressive-Smart 3-State Hibernation:**
-  - `Active` → `TrySuspend` at 5 min (or 90 s when > 10 tabs).
-  - `Suspended` → `Discarded` (`Close()` + SQLite state) at 30 min or under `ullAvailPageFile` Commit pressure.
+  - `Active` → `TrySuspend` at 5 min (or 90 s when > 10 tabs; `60 s` in inactive Workspaces).
+  - `Suspended` → `Discarded` (`Close()` + SQLite state) at 30 min (`10 min` in inactive Workspaces) or under `ullAvailPageFile` Commit pressure.
+  - Anti-thrashing grace (`120 s` post-wake, `+60 s` post-audio), deterministic eviction score with hysteresis under memory pressure, and 7-day auto-archive of unpinned `Discarded` tabs (searchable via `Ctrl+K`).
   - Protects audio playback, active Split View panels, pinned tabs, and dirty forms.
 - **Shortcuts & Input:** 100% standard Windows/Chrome shortcuts by default, plus opt-in **Link Hinting** and opt-in configurable **quick mouse gestures**.
-- **Open Portable Persistence:** Human-readable JSON/Markdown + SQLite state with automatic pre-update backups (zero mandatory account, zero lock-in, Syncthing/cloud-folder friendly).
+- **Open Portable Persistence:** Human-readable JSON/Markdown + SQLite state with automatic pre-update backups (zero mandatory account, zero lock-in), crash-loop protection (`clean_shutdown` + `crash_streak >= 2` forcing all restored tabs to `Discarded`), and SQLite hygiene (`PRAGMA trusted_schema = OFF`, `PRAGMA quick_check(1)`, `VACUUM INTO` pre-migration backups, `PRAGMA wal_checkpoint(TRUNCATE)` on clean exit).
 
 ---
 
@@ -62,6 +67,7 @@ This roadmap defines the phased plan for **Vela Browser** (`vela`), a Windows-fi
   - `adblock-rust` v0.13+ (FlatBuffers zero-copy) for cosmetic CSS filtering and `document_start` scriptlets.
   - Quick per-domain toggle directly in the address bar.
 - **Navigation Hygiene:** HTTPS-First by default, curated URL parameter stripping protecting SAML/OAuth flows + manual "Copy Clean Link", Global Privacy Control (GPC), and automatic cookie banner rejection (`Autoconsent`).
+- **Workspace Routing Rules:** Lightweight declarative rules (`*.company.com → Work`, `auto_sleep`, `pin`) and an option to open external OS links in a neutral/ephemeral Workspace (protecting sensitive Workspaces such as banking).
 - **WebRTC Policy:** `default_public_interface_only` by default + opt-in Strict VPN mode (`disable_non_proxied_udp`).
 - **Passkeys & No Custom Password Manager:** Native Windows 11 24H2+ Passkey providers (Windows Hello, 1Password, Bitwarden via OS broker) + defensive `mediation: 'conditional'` patch mitigating WebView2 crash bug #5851.
 - **Extensibility Foundation (for Vela Store):**
@@ -115,6 +121,7 @@ This roadmap defines the phased plan for **Vela Browser** (`vela`), a Windows-fi
 - **Cross-Platform Ports:**
   - **macOS 14+:** `crates/engine-wkwebview` (`objc2-web-kit`, partitioned `WKContentRuleList` ≤ 150k rules, `interactionState`, `WKWebsiteDataStore(forIdentifier:)`, Data Protection Keychain).
   - **Linux:** `crates/engine-cef` or `crates/engine-webkitgtk` via Flatpak + `oo7` (`org.freedesktop.portal.Secret`).
+  - **CI & Releases:** Once `engine-wkwebview` and `engine-webkitgtk`/`engine-cef` exist, add them to `.github/workflows/ci.yml` and `.github/workflows/release.yml` to publish `.dmg` and `.AppImage`/`.deb` alongside Windows in a unified `SHA256SUMS.txt`.
 
 ---
 

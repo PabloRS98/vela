@@ -51,9 +51,9 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path dist | Out-Null
-          $exeName = "vela-$env:RELEASE_VERSION-windows-x64.exe"
-          $zipName = "vela-$env:RELEASE_VERSION-windows-x64-portable.zip"
-          $setupName = "Vela-Setup-x64.exe"
+          $exeName = "Vela_${env:RELEASE_VERSION}_windows_x64.exe"
+          $zipName = "Vela_${env:RELEASE_VERSION}_windows_x64_portable.zip"
+          $setupName = "Vela_${env:RELEASE_VERSION}_windows_x64_setup.exe"
 
           Copy-Item target\release-dist\vela.exe "dist\$exeName"
           Copy-Item target\installer\Vela-Setup-x64.exe "dist\$setupName"
@@ -78,9 +78,9 @@ jobs:
         uses: actions/attest-build-provenance@v2
         with:
           subject-path: |
-            dist/vela-*-windows-x64.exe
-            dist/vela-*-windows-x64-portable.zip
-            dist/Vela-Setup-x64.exe
+            dist/Vela_*_windows_x64.exe
+            dist/Vela_*_windows_x64_portable.zip
+            dist/Vela_*_windows_x64_setup.exe
 
       - name: Publish GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
@@ -88,11 +88,13 @@ jobs:
         with:
           generate_release_notes: true
           body: |
+            Windows x64 builds verified with `SHA256SUMS.txt`. macOS and Linux backends are planned in the roadmap.
+
             ---
 
-            If you find Vela useful, you can support the project here: https://buymeacoffee.com/pablors
+            🌐 More projects at [pablors.net](https://pablors.net) · ☕ [Buy Me a Coffee](https://buymeacoffee.com/pablors)
           files: |
-            dist/vela-*-windows-x64.exe
-            dist/vela-*-windows-x64-portable.zip
-            dist/Vela-Setup-x64.exe
+            dist/Vela_*_windows_x64.exe
+            dist/Vela_*_windows_x64_portable.zip
+            dist/Vela_*_windows_x64_setup.exe
             dist/SHA256SUMS.txt

@@ -10,11 +10,12 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DWM_SYSTEMBACKDROP_TYPE, DWM_WINDOW_CORNER_PREFERENCE, DWMSBT_TABBEDWINDOW, DWMWA_CLOAK,
     DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
-    DWMWCP_ROUND, DwmSetWindowAttribute,
+    DWMWCP_ROUND, DwmExtendFrameIntoClientArea, DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
 use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, GetSystemMetricsForDpi,
     SetProcessDpiAwarenessContext,
@@ -103,6 +104,20 @@ pub fn apply_mica_alt(hwnd: HWND) {
     }
 }
 
+/// Extends the DWM frame 1 px into the client area so frameless custom titlebars
+/// keep native shadows/borders without painting a white outer strip.
+pub fn extend_frame_for_custom_titlebar(hwnd: HWND) {
+    let margins = MARGINS {
+        cxLeftWidth: 0,
+        cxRightWidth: 0,
+        cyTopHeight: 1,
+        cyBottomHeight: 0,
+    };
+    unsafe {
+        let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
+    }
+}
+
 /// Applies native Windows 11 rounded window corners (`DWMWCP_ROUND`).
 pub fn apply_rounded_corners(hwnd: HWND) {
     let preference: DWM_WINDOW_CORNER_PREFERENCE = DWMWCP_ROUND;
@@ -178,6 +193,7 @@ pub unsafe fn handle_nchittest(
     lparam: LPARAM,
     max_btn: RECT,
     caption_h: i32,
+    is_interactive_x: impl Fn(i32) -> bool,
 ) -> LRESULT {
     let default_ht = unsafe { DefWindowProcW(hwnd, WM_NCHITTEST, wparam, lparam) };
     if default_ht != LRESULT(HTCLIENT as isize) {
@@ -235,6 +251,9 @@ pub unsafe fn handle_nchittest(
         return LRESULT(HTMAXBUTTON as isize);
     }
     if pt.y < caption_h {
+        if is_interactive_x(pt.x) {
+            return LRESULT(HTCLIENT as isize);
+        }
         return LRESULT(HTCAPTION as isize);
     }
     LRESULT(HTCLIENT as isize)

@@ -1,10 +1,14 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 //! Main entrypoint for the `vela` desktop browser executable.
 
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
 
 fn main() {
+    if updater::handle_watch_update_from_args() {
+        return;
+    }
     updater::wait_for_parent_pid_from_args();
-    updater::sweep_old_executable();
 
     tracing_subscriber::fmt()
         .with_env_filter(

@@ -11,11 +11,12 @@ use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::{Duration, Instant};
 
 use semver::Version;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
-use windows::Win32::Foundation::CloseHandle;
+use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
 use windows::Win32::Networking::WinHttp::{
     URL_COMPONENTS, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_DISABLE_COOKIES,
     WINHTTP_FLAG_SECURE, WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2, WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3,
@@ -27,12 +28,16 @@ use windows::Win32::Networking::WinHttp::{
 use windows::Win32::System::Registry::{
     HKEY_CURRENT_USER, KEY_SET_VALUE, REG_SZ, RegCloseKey, RegOpenKeyExW, RegSetValueExW,
 };
-use windows::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject};
+use windows::Win32::System::Threading::{
+    OpenProcess, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, TerminateProcess, WaitForSingleObject,
+};
 use windows::core::{HSTRING, PCWSTR, PWSTR, w};
 
 pub const GITHUB_LATEST_API_URL: &str =
     "https://api.github.com/repos/PabloRS98/vela/releases/latest";
 pub const GITHUB_RELEASES_URL: &str = "https://github.com/PabloRS98/vela/releases/latest";
+pub const WEBSITE_URL: &str = "https://pablors.net";
+pub const BUY_ME_A_COFFEE_URL: &str = "https://buymeacoffee.com/pablors";
 const ALLOWED_DOWNLOAD_PREFIX: &str = "https://github.com/PabloRS98/vela/releases/download/";
 const UNINSTALL_REG_PATHS: &[&str] = &[
     "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Vela",
@@ -150,11 +155,50 @@ pub fn is_dev_build_path(exe_path: &Path) -> bool {
     lower.contains("\\target\\") || lower.contains("/target/")
 }
 
-/// Detects externally managed installations via a `.managed` marker file.
-pub fn is_managed_install(exe_path: &Path) -> bool {
-    exe_path
+/// Returns the external package manager name if `exe_path` is managed externally.
+pub fn managed_install_reason(exe_path: &Path) -> Option<&'static str> {
+    if exe_path
         .parent()
         .is_some_and(|dir| dir.join(".managed").exists())
+    {
+        return Some("external package manager (.managed)");
+    }
+    let normalized = exe_path
+        .to_string_lossy()
+        .to_ascii_lowercase()
+        .replace('\\', "/");
+    if normalized.contains("/windowsapps/") {
+        return Some("Microsoft Store");
+    }
+    if normalized.contains("/scoop/apps/") || normalized.contains("/scoop/shims/") {
+        return Some("Scoop");
+    }
+    if normalized.contains("/microsoft/winget/packages/") {
+        return Some("Winget");
+    }
+    if normalized.contains("/homebrew/")
+        || normalized.contains("/cellar/")
+        || normalized.contains("/linuxbrew/")
+    {
+        return Some("Homebrew");
+    }
+    if normalized.starts_with("/app/") || std::env::var_os("FLATPAK_ID").is_some() {
+        return Some("Flatpak");
+    }
+    None
+}
+
+/// Detects externally managed installations (Winget, Scoop, Store, Homebrew, Flatpak, or `.managed`).
+pub fn is_managed_install(exe_path: &Path) -> bool {
+    managed_install_reason(exe_path).is_some()
+}
+
+/// Returns the reason self-updates are disabled for `exe_path`, if any.
+pub fn self_update_disabled_reason(exe_path: &Path) -> Option<&'static str> {
+    if is_dev_build_path(exe_path) {
+        return Some("development build (target/)");
+    }
+    managed_install_reason(exe_path)
 }
 
 fn new_exe_path_for(target: &Path) -> PathBuf {
@@ -171,6 +215,54 @@ fn old_exe_path_for(target: &Path) -> PathBuf {
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_else(|| "vela".to_string());
     target.with_file_name(format!("{stem}.old.exe"))
+}
+
+fn broken_exe_path_for(target: &Path) -> PathBuf {
+    let stem = target
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "vela".to_string());
+    target.with_file_name(format!("{stem}.broken.exe"))
+}
+
+fn pending_marker_path_for(target: &Path) -> PathBuf {
+    let stem = target
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "vela".to_string());
+    target.with_file_name(format!("{stem}.update-pending"))
+}
+
+fn rollback_from_backup(target: &Path, prev_version: &str) -> Result<(), String> {
+    let backup = old_exe_path_for(target);
+    if !backup.exists() {
+        return Err(format!(
+            "Backup executable not found: '{}'",
+            backup.display()
+        ));
+    }
+    let broken = broken_exe_path_for(target);
+    if broken.exists() {
+        let _ = fs::remove_file(&broken);
+    }
+    if target.exists() {
+        let _ = fs::rename(target, &broken);
+    }
+    // Use copy (not rename) so a watcher running from `vela.old.exe` can restore `vela.exe`.
+    if let Err(err) = fs::copy(&backup, target) {
+        if broken.exists() {
+            let _ = fs::rename(&broken, target);
+        }
+        return Err(format!(
+            "Failed to restore '{}' from '{}': {err}",
+            target.display(),
+            backup.display()
+        ));
+    }
+    let pending = pending_marker_path_for(target);
+    let _ = fs::remove_file(pending);
+    update_uninstall_display_version(prev_version);
+    Ok(())
 }
 
 fn swap_binary_atomic(target: &Path, staged_new: &Path) -> Result<(), String> {
@@ -196,6 +288,9 @@ fn swap_binary_atomic(target: &Path, staged_new: &Path) -> Result<(), String> {
 }
 
 fn update_uninstall_display_version(version: &str) {
+    if std::env::var_os("VELA_NO_REGISTRY_UPDATE").is_some() {
+        return;
+    }
     let wide_val: Vec<u16> = version.encode_utf16().chain(std::iter::once(0)).collect();
     let bytes: &[u8] =
         unsafe { std::slice::from_raw_parts(wide_val.as_ptr() as *const u8, wide_val.len() * 2) };
@@ -376,6 +471,38 @@ fn http_get_bytes(url: &str, accept_github_json: bool) -> Result<Vec<u8>, String
     Ok(body)
 }
 
+fn select_windows_x64_asset<'a>(
+    assets: &'a [GithubAsset],
+    version: &str,
+) -> Option<&'a GithubAsset> {
+    let std_name = format!("Vela_{version}_windows_x64.exe");
+    let legacy_name = format!("vela-{version}-windows-x64.exe");
+    assets
+        .iter()
+        .find(|a| a.name.eq_ignore_ascii_case(&std_name))
+        .or_else(|| {
+            assets.iter().find(|a| {
+                let lower = a.name.to_ascii_lowercase();
+                lower.ends_with("_windows_x64.exe") && !lower.ends_with("_setup.exe")
+            })
+        })
+        .or_else(|| {
+            assets
+                .iter()
+                .find(|a| a.name.eq_ignore_ascii_case(&legacy_name))
+        })
+        .or_else(|| {
+            assets
+                .iter()
+                .find(|a| a.name.to_ascii_lowercase().ends_with("-windows-x64.exe"))
+        })
+        .or_else(|| {
+            assets
+                .iter()
+                .find(|a| a.name.eq_ignore_ascii_case("vela.exe"))
+        })
+}
+
 /// Checks GitHub Releases for a newer SemVer 2.0.0 version of Vela.
 pub fn check_for_updates(current_version: &str) -> Result<UpdateCheckOutcome, String> {
     let bytes = http_get_bytes(GITHUB_LATEST_API_URL, true)?;
@@ -390,29 +517,12 @@ pub fn check_for_updates(current_version: &str) -> Result<UpdateCheckOutcome, St
         });
     }
 
-    let preferred_name = format!("vela-{latest_ver}-windows-x64.exe");
-    let asset = release
-        .assets
-        .iter()
-        .find(|a| a.name.eq_ignore_ascii_case(&preferred_name))
-        .or_else(|| {
-            release
-                .assets
-                .iter()
-                .find(|a| a.name.to_ascii_lowercase().ends_with("-windows-x64.exe"))
-        })
-        .or_else(|| {
-            release
-                .assets
-                .iter()
-                .find(|a| a.name.eq_ignore_ascii_case("vela.exe"))
-        })
-        .ok_or_else(|| {
-            format!(
-                "Release {} does not contain a Windows x64 executable.",
-                release.tag_name
-            )
-        })?;
+    let asset = select_windows_x64_asset(&release.assets, &latest_ver).ok_or_else(|| {
+        format!(
+            "Release {} does not contain a Windows x64 executable.",
+            release.tag_name
+        )
+    })?;
 
     let sha256sums_url = release
         .assets
@@ -437,14 +547,8 @@ pub fn download_and_apply_update(info: &UpdateInfo) -> Result<(), String> {
     let current_exe =
         std::env::current_exe().map_err(|e| format!("Failed to locate current executable: {e}"))?;
 
-    if is_dev_build_path(&current_exe) {
-        return Err(
-            "Auto-update is disabled when running from a development build directory (\\target\\)."
-                .to_string(),
-        );
-    }
-    if is_managed_install(&current_exe) {
-        return Err("Updates are managed externally.".to_string());
+    if let Some(reason) = self_update_disabled_reason(&current_exe) {
+        return Err(format!("Auto-update is disabled ({reason})."));
     }
 
     let sums_url = info
@@ -487,15 +591,143 @@ pub fn download_and_apply_update(info: &UpdateInfo) -> Result<(), String> {
         return Err("SHA-256 mismatch for downloaded executable; update aborted.".to_string());
     }
 
-    swap_binary_atomic(&current_exe, &staged_new)?;
-    update_uninstall_display_version(&info.version);
+    let prev_version = env!("CARGO_PKG_VERSION");
+    let pending = pending_marker_path_for(&current_exe);
+    fs::write(&pending, format!("{prev_version}\n{}", info.version)).map_err(|e| {
+        let _ = fs::remove_file(&staged_new);
+        format!("Failed to write update marker '{}': {e}", pending.display())
+    })?;
 
-    Command::new(&current_exe)
+    if let Err(err) = swap_binary_atomic(&current_exe, &staged_new) {
+        let _ = fs::remove_file(&pending);
+        return Err(err);
+    }
+
+    let child = match Command::new(&current_exe)
         .args(["--wait-pid", &std::process::id().to_string()])
         .spawn()
-        .map_err(|e| format!("Failed to relaunch '{}': {e}", current_exe.display()))?;
+    {
+        Ok(c) => c,
+        Err(err) => {
+            let _ = rollback_from_backup(&current_exe, prev_version);
+            return Err(format!(
+                "Failed to launch updated binary '{}' (rolled back): {err}",
+                current_exe.display()
+            ));
+        }
+    };
 
+    // Spawn an independent watcher from the known-good old binary so rollback
+    // succeeds even if the new binary crashes immediately or this process exits.
+    let backup = old_exe_path_for(&current_exe);
+    if backup.exists() {
+        let _ = Command::new(&backup)
+            .args([
+                "--watch-update",
+                "--child-pid",
+                &child.id().to_string(),
+                "--target",
+                &current_exe.to_string_lossy(),
+                "--prev-version",
+                prev_version,
+            ])
+            .spawn();
+    }
+
+    update_uninstall_display_version(&info.version);
     Ok(())
+}
+
+/// If launched with `--watch-update`, supervises the newly updated process and
+/// automatically rolls back to `<app>.old.exe` if it exits or times out before
+/// confirming that its main window opened. Returns `true` when the caller should exit.
+pub fn handle_watch_update_from_args() -> bool {
+    let args: Vec<String> = std::env::args().collect();
+    if !args.iter().any(|a| a == "--watch-update") {
+        return false;
+    }
+
+    let mut child_pid: Option<u32> = None;
+    let mut target: Option<PathBuf> = None;
+    let mut prev_version = env!("CARGO_PKG_VERSION").to_string();
+
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--child-pid" if i + 1 < args.len() => {
+                child_pid = args[i + 1].parse().ok();
+                i += 1;
+            }
+            "--target" if i + 1 < args.len() => {
+                target = Some(PathBuf::from(&args[i + 1]));
+                i += 1;
+            }
+            "--prev-version" if i + 1 < args.len() => {
+                prev_version = args[i + 1].clone();
+                i += 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+
+    if let (Some(pid), Some(target_path)) = (child_pid, target) {
+        let confirmed = watch_child_until_confirmed(pid, &target_path, Duration::from_secs(20));
+        if !confirmed && rollback_from_backup(&target_path, &prev_version).is_ok() {
+            let _ = Command::new(&target_path).spawn();
+        }
+    }
+    true
+}
+
+fn watch_child_until_confirmed(child_pid: u32, target: &Path, timeout: Duration) -> bool {
+    let pending = pending_marker_path_for(target);
+    let start = Instant::now();
+
+    loop {
+        if !pending.exists() {
+            return true;
+        }
+        if start.elapsed() >= timeout {
+            // Timed out without confirming: terminate the hung child if still alive.
+            unsafe {
+                if let Ok(handle) = OpenProcess(PROCESS_TERMINATE, false, child_pid) {
+                    let _ = TerminateProcess(handle, 1);
+                    let _ = CloseHandle(handle);
+                }
+            }
+            return !pending.exists();
+        }
+
+        // Probe whether the child process has already exited.
+        let exited = unsafe {
+            match OpenProcess(PROCESS_SYNCHRONIZE, false, child_pid) {
+                Ok(handle) => {
+                    let wait = WaitForSingleObject(handle, 150);
+                    let _ = CloseHandle(handle);
+                    wait == WAIT_OBJECT_0
+                }
+                Err(_) => true,
+            }
+        };
+
+        if exited {
+            return !pending.exists();
+        }
+    }
+}
+
+/// Marks the update as confirmed after the main window has successfully opened,
+/// and then cleans up backup/staging files (keeping them untouched until confirmed).
+pub fn confirm_update_started() {
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let pending = pending_marker_path_for(&exe);
+    if pending.exists() {
+        let _ = fs::remove_file(&pending);
+    }
+    sweep_old_executable();
 }
 
 /// Waits for `--wait-pid <PID>` if supplied on the command line (up to 15 s).
@@ -518,13 +750,17 @@ pub fn wait_for_parent_pid_from_args() {
     }
 }
 
-/// Removes leftover `<app>.old.exe` / `<app>.new.exe` (and legacy `.exe.old`/`.exe.new`)
-/// only when the active executable exists.
+/// Removes leftover `<app>.old.exe` / `<app>.new.exe` / `<app>.broken.exe`
+/// (and legacy `.exe.old`/`.exe.new`) only when the active executable exists
+/// and no unconfirmed update marker is present.
 pub fn sweep_old_executable() {
     let Ok(exe) = std::env::current_exe() else {
         return;
     };
     if !exe.exists() {
+        return;
+    }
+    if pending_marker_path_for(&exe).exists() {
         return;
     }
 
@@ -536,6 +772,7 @@ pub fn sweep_old_executable() {
     for path in [
         old_exe_path_for(&exe),
         new_exe_path_for(&exe),
+        broken_exe_path_for(&exe),
         PathBuf::from(legacy_old),
         PathBuf::from(legacy_new),
     ] {
@@ -627,6 +864,125 @@ mod tests {
         let missing = dir.join("missing.new.exe");
         assert!(swap_binary_atomic(&target, &missing).is_err());
         assert_eq!(fs::read(&target).unwrap(), b"v2");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn managed_install_detects_winget_scoop_store_homebrew_flatpak() {
+        assert_eq!(
+            managed_install_reason(Path::new(
+                r"C:\Program Files\WindowsApps\PabloRS98.Vela_0.1.1\vela.exe"
+            )),
+            Some("Microsoft Store")
+        );
+        assert_eq!(
+            managed_install_reason(Path::new(
+                r"C:\Users\pablo\scoop\apps\vela\current\vela.exe"
+            )),
+            Some("Scoop")
+        );
+        assert_eq!(
+            managed_install_reason(Path::new(
+                r"C:\Users\pablo\AppData\Local\Microsoft\WinGet\Packages\PabloRS98.Vela\vela.exe"
+            )),
+            Some("Winget")
+        );
+        assert_eq!(
+            managed_install_reason(Path::new("/opt/homebrew/Cellar/vela/0.1.1/bin/vela")),
+            Some("Homebrew")
+        );
+        assert_eq!(
+            managed_install_reason(Path::new("/app/bin/vela")),
+            Some("Flatpak")
+        );
+        assert_eq!(
+            managed_install_reason(Path::new(r"C:\Users\pablo\AppData\Local\Vela\vela.exe")),
+            None
+        );
+    }
+
+    #[test]
+    fn select_windows_x64_asset_prefers_standard_naming_and_skips_setup() {
+        let standard = vec![
+            GithubAsset {
+                name: "Vela_0.2.0_windows_x64_setup.exe".into(),
+                browser_download_url: "https://example/setup".into(),
+            },
+            GithubAsset {
+                name: "Vela_0.2.0_windows_x64.exe".into(),
+                browser_download_url: "https://example/exe".into(),
+            },
+        ];
+        assert_eq!(
+            select_windows_x64_asset(&standard, "0.2.0").map(|a| a.name.as_str()),
+            Some("Vela_0.2.0_windows_x64.exe")
+        );
+
+        let legacy = vec![GithubAsset {
+            name: "vela-0.2.0-windows-x64.exe".into(),
+            browser_download_url: "https://example/legacy".into(),
+        }];
+        assert_eq!(
+            select_windows_x64_asset(&legacy, "0.2.0").map(|a| a.name.as_str()),
+            Some("vela-0.2.0-windows-x64.exe")
+        );
+    }
+
+    #[test]
+    fn rollback_restores_old_exe_and_clears_pending_marker() {
+        let dir = std::env::temp_dir().join(format!("vela_rb_backup_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let target = dir.join("vela.exe");
+        let backup = old_exe_path_for(&target);
+        let broken = broken_exe_path_for(&target);
+        let pending = pending_marker_path_for(&target);
+
+        fs::write(&target, b"broken-new-binary").unwrap();
+        fs::write(&backup, b"working-old-binary").unwrap();
+        fs::write(&pending, b"0.1.0\n0.1.1").unwrap();
+
+        // Safety: test must not touch Windows registry.
+        unsafe {
+            std::env::set_var("VELA_NO_REGISTRY_UPDATE", "1");
+        }
+        rollback_from_backup(&target, "0.1.0").unwrap();
+
+        assert_eq!(fs::read(&target).unwrap(), b"working-old-binary");
+        assert_eq!(fs::read(&broken).unwrap(), b"broken-new-binary");
+        assert!(!pending.exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn watcher_detects_early_exit_without_confirmation() {
+        let dir = std::env::temp_dir().join(format!("vela_watch_fail_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let target = dir.join("vela.exe");
+        let pending = pending_marker_path_for(&target);
+        fs::write(&pending, b"0.1.0\n0.1.1").unwrap();
+
+        // Spawn a short-lived process that exits immediately without removing `pending`.
+        let mut child = Command::new("cmd.exe")
+            .args(["/C", "exit 1"])
+            .spawn()
+            .unwrap();
+        let confirmed = watch_child_until_confirmed(child.id(), &target, Duration::from_secs(5));
+        let _ = child.wait();
+        assert!(!confirmed);
+
+        // Removing `pending` simulates the new window opening and confirming.
+        fs::remove_file(&pending).unwrap();
+        assert!(watch_child_until_confirmed(
+            child.id(),
+            &target,
+            Duration::from_secs(1)
+        ));
 
         let _ = fs::remove_dir_all(&dir);
     }
